@@ -1,0 +1,187 @@
+services:
+  edge-router:
+    build:
+      context: ./docker/edge-router
+      dockerfile: Dockerfile
+    container_name: edge-router
+    hostname: edge-router
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.send_redirects=0
+      - net.ipv4.conf.default.send_redirects=0
+    environment:
+      - ROUTER_IP=172.28.0.10
+      - LEGIT_USER_IP=172.28.0.11
+      - TRAFFIC_SIM_IP=172.28.0.12
+      - WEB_SERVER_IP=172.28.0.20
+      - BRAIN_IP=172.28.0.30
+      - BRAIN_ALERT_WEBHOOK_URL=http://172.28.0.30:9002/alert
+      - WEB_SERVER_HEALTH_URL=http://172.28.0.20:8000/health
+      - LINK_BANDWIDTH_MBIT=10
+      - ALERT_MBPS_THRESHOLD=${ALERT_MBPS_THRESHOLD:-3.5}
+      - ALERT_PPS_THRESHOLD=${ALERT_PPS_THRESHOLD:-180}
+      - ALERT_ERROR_RATE_THRESHOLD=${ALERT_ERROR_RATE_THRESHOLD:-0.15}
+      - ALERT_COOLDOWN_SECONDS=${ALERT_COOLDOWN_SECONDS:-30}
+      - SHARED_STATE_DIR=/shared_state
+    volumes:
+      - shared_state:/shared_state
+    networks:
+      ddos_sim_net:
+        ipv4_address: 172.28.0.10
+    restart: unless-stopped
+
+  web-server:
+    build:
+      context: ./docker/web-server
+      dockerfile: Dockerfile
+    container_name: web-server
+    hostname: web-server
+    depends_on:
+      - edge-router
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      - net.ipv4.conf.all.accept_redirects=0
+      - net.ipv4.conf.default.accept_redirects=0
+    environment:
+      - EDGE_ROUTER_IP=172.28.0.10
+      - MAX_CONCURRENT_REQUESTS=14
+      - BASE_LATENCY_MS=24
+      - SHARED_STATE_DIR=/shared_state
+    volumes:
+      - shared_state:/shared_state
+    networks:
+      ddos_sim_net:
+        ipv4_address: 172.28.0.20
+    restart: unless-stopped
+
+  legit-users:
+    build:
+      context: ./docker/traffic-sim
+      dockerfile: Dockerfile
+    container_name: legit-users
+    hostname: legit-users
+    depends_on:
+      - edge-router
+      - web-server
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      - net.ipv4.conf.all.accept_redirects=0
+      - net.ipv4.conf.default.accept_redirects=0
+    environment:
+      - SIM_ROLE=legit
+      - SOURCE_IP=172.28.0.11
+      - EDGE_ROUTER_IP=172.28.0.10
+      - WEB_SERVER_IP=172.28.0.20
+      - TARGET_BASE_URL=http://172.28.0.20:8000
+      - SHARED_STATE_DIR=/shared_state
+      - DATASETS_DIR=/app/datasets
+      - REAL_CIC_DIR=/app/CIC-DDoS2019
+    volumes:
+      - ./datasets:/app/datasets:ro
+      - ./CIC-DDoS2019:/app/CIC-DDoS2019:ro
+      - shared_state:/shared_state
+    networks:
+      ddos_sim_net:
+        ipv4_address: 172.28.0.11
+    restart: unless-stopped
+
+  traffic-sim:
+    build:
+      context: ./docker/traffic-sim
+      dockerfile: Dockerfile
+    container_name: traffic-sim
+    hostname: traffic-sim
+    depends_on:
+      - edge-router
+      - web-server
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    sysctls:
+      - net.ipv4.conf.all.accept_redirects=0
+      - net.ipv4.conf.default.accept_redirects=0
+    environment:
+      - SIM_ROLE=simulator
+      - PRIMARY_IP=172.28.0.12
+      - ALIAS_START=101
+      - ALIAS_END=120
+      - SUBNET_PREFIX=172.28.0
+      - EDGE_ROUTER_IP=172.28.0.10
+      - WEB_SERVER_IP=172.28.0.20
+      - TARGET_BASE_URL=http://172.28.0.20:8000
+      - SHARED_STATE_DIR=/shared_state
+      - DATASETS_DIR=/app/datasets
+      - REAL_CIC_DIR=/app/CIC-DDoS2019
+    volumes:
+      - ./datasets:/app/datasets:ro
+      - ./CIC-DDoS2019:/app/CIC-DDoS2019:ro
+      - shared_state:/shared_state
+    networks:
+      ddos_sim_net:
+        ipv4_address: 172.28.0.12
+    restart: unless-stopped
+
+  brain:
+    build:
+      context: ./brain
+      dockerfile: Dockerfile
+    container_name: brain
+    hostname: brain
+    depends_on:
+      - edge-router
+      - web-server
+      - traffic-sim
+    env_file:
+      - path: ./.env
+        required: false
+    environment:
+      - LLM_PROVIDER=${LLM_PROVIDER:-auto}
+      - NMLAB_BASE_URL=${NMLAB_BASE_URL:-}
+      - NMLAB_API_KEY=${NMLAB_API_KEY:-}
+      - NMLAB_MODEL=${NMLAB_MODEL:-qwen3.6:35b-a3b}
+      - NMLAB_ENABLE_THINKING=${NMLAB_ENABLE_THINKING:-false}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - EDGE_ROUTER_API_URL=http://172.28.0.10:9000
+      - TRAFFIC_SIM_API_URL=http://172.28.0.12:9001
+      - WEB_SERVER_URL=http://172.28.0.20:8000
+      - BRAIN_ALERT_WEBHOOK_URL=http://172.28.0.30:9002
+      - DEFAULT_MITIGATION_TTL_SECONDS=${DEFAULT_MITIGATION_TTL_SECONDS:-900}
+      - SHARED_STATE_DIR=/shared_state
+      - RAG_DOCS_DIR=/app/rag_docs
+      - DATASETS_DIR=/app/datasets
+      - REAL_CIC_DIR=/app/CIC-DDoS2019
+      - CHROMA_PERSIST_DIR=/shared_state/chroma_db
+    ports:
+      - "8501:8501"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./rag_docs:/app/rag_docs:ro
+      - ./datasets:/app/datasets:ro
+      - ./CIC-DDoS2019:/app/CIC-DDoS2019:ro
+      - shared_state:/shared_state
+    networks:
+      ddos_sim_net:
+        ipv4_address: 172.28.0.30
+    restart: unless-stopped
+
+volumes:
+  shared_state:
+
+networks:
+  ddos_sim_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+          gateway: 172.28.0.1

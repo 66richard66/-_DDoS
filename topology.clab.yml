@@ -1,0 +1,130 @@
+# ==============================================================================
+# Containerlab 虛擬網路拓撲定義檔 (與 docker-compose.yml 完全對應)
+# 啟動前請先建置本地映像檔：
+#   docker compose build
+# 部署拓撲：
+#   sudo containerlab deploy -t topology.clab.yml
+# 銷毀拓撲：
+#   sudo containerlab destroy -t topology.clab.yml
+# ==============================================================================
+name: ddos-aiops-lab
+
+mgmt:
+  network: ddos_clab_mgmt
+  ipv4-subnet: 172.28.0.0/24
+
+topology:
+  nodes:
+    edge-router:
+      kind: linux
+      image: ddos-aiops-agent-edge-router:latest
+      mgmt-ipv4: 172.28.0.10
+      sysctls:
+        net.ipv4.ip_forward: 1
+        net.ipv4.conf.all.send_redirects: 0
+        net.ipv4.conf.default.send_redirects: 0
+      env:
+        ROUTER_IP: "172.28.0.10"
+        LEGIT_USER_IP: "172.28.0.11"
+        TRAFFIC_SIM_IP: "172.28.0.12"
+        WEB_SERVER_IP: "172.28.0.20"
+        BRAIN_IP: "172.28.0.30"
+        BRAIN_ALERT_WEBHOOK_URL: "http://172.28.0.30:9002/alert"
+        WEB_SERVER_HEALTH_URL: "http://172.28.0.20:8000/health"
+        LINK_BANDWIDTH_MBIT: "10"
+        ALERT_MBPS_THRESHOLD: "3.5"
+        ALERT_PPS_THRESHOLD: "180"
+        ALERT_ERROR_RATE_THRESHOLD: "0.15"
+        ALERT_COOLDOWN_SECONDS: "30"
+        SHARED_STATE_DIR: "/shared_state"
+      binds:
+        - ./shared_state:/shared_state
+
+    web-server:
+      kind: linux
+      image: ddos-aiops-agent-web-server:latest
+      mgmt-ipv4: 172.28.0.20
+      sysctls:
+        net.ipv4.conf.all.accept_redirects: 0
+        net.ipv4.conf.default.accept_redirects: 0
+      env:
+        EDGE_ROUTER_IP: "172.28.0.10"
+        MAX_CONCURRENT_REQUESTS: "24"
+        BASE_LATENCY_MS: "28"
+        SHARED_STATE_DIR: "/shared_state"
+      binds:
+        - ./shared_state:/shared_state
+
+    legit-users:
+      kind: linux
+      image: ddos-aiops-agent-legit-users:latest
+      mgmt-ipv4: 172.28.0.11
+      sysctls:
+        net.ipv4.conf.all.accept_redirects: 0
+        net.ipv4.conf.default.accept_redirects: 0
+      env:
+        SIM_ROLE: "legit"
+        SOURCE_IP: "172.28.0.11"
+        EDGE_ROUTER_IP: "172.28.0.10"
+        WEB_SERVER_IP: "172.28.0.20"
+        TARGET_BASE_URL: "http://172.28.0.20:8000"
+        SHARED_STATE_DIR: "/shared_state"
+        DATASETS_DIR: "/app/datasets"
+        REAL_CIC_DIR: "/app/CIC-DDoS2019"
+      binds:
+        - ./datasets:/app/datasets:ro
+        - ./CIC-DDoS2019:/app/CIC-DDoS2019:ro
+        - ./shared_state:/shared_state
+
+    traffic-sim:
+      kind: linux
+      image: ddos-aiops-agent-traffic-sim:latest
+      mgmt-ipv4: 172.28.0.12
+      sysctls:
+        net.ipv4.conf.all.accept_redirects: 0
+        net.ipv4.conf.default.accept_redirects: 0
+      env:
+        SIM_ROLE: "simulator"
+        PRIMARY_IP: "172.28.0.12"
+        ALIAS_START: "101"
+        ALIAS_END: "120"
+        SUBNET_PREFIX: "172.28.0"
+        EDGE_ROUTER_IP: "172.28.0.10"
+        WEB_SERVER_IP: "172.28.0.20"
+        TARGET_BASE_URL: "http://172.28.0.20:8000"
+        SHARED_STATE_DIR: "/shared_state"
+        DATASETS_DIR: "/app/datasets"
+        REAL_CIC_DIR: "/app/CIC-DDoS2019"
+      binds:
+        - ./datasets:/app/datasets:ro
+        - ./CIC-DDoS2019:/app/CIC-DDoS2019:ro
+        - ./shared_state:/shared_state
+
+    brain:
+      kind: linux
+      image: ddos-aiops-agent-brain:latest
+      mgmt-ipv4: 172.28.0.30
+      ports:
+        - "8501:8501"
+      env:
+        LLM_PROVIDER: "auto"
+        EDGE_ROUTER_API_URL: "http://172.28.0.10:9000"
+        TRAFFIC_SIM_API_URL: "http://172.28.0.12:9001"
+        WEB_SERVER_URL: "http://172.28.0.20:8000"
+        BRAIN_ALERT_WEBHOOK_URL: "http://172.28.0.30:9002"
+        DEFAULT_MITIGATION_TTL_SECONDS: "900"
+        SHARED_STATE_DIR: "/shared_state"
+        RAG_DOCS_DIR: "/app/rag_docs"
+        DATASETS_DIR: "/app/datasets"
+        REAL_CIC_DIR: "/app/CIC-DDoS2019"
+        CHROMA_PERSIST_DIR: "/shared_state/chroma_db"
+      binds:
+        - ./rag_docs:/app/rag_docs:ro
+        - ./datasets:/app/datasets:ro
+        - ./CIC-DDoS2019:/app/CIC-DDoS2019:ro
+        - ./shared_state:/shared_state
+
+  links:
+    - endpoints: ["legit-users:eth1", "edge-router:eth1"]
+    - endpoints: ["traffic-sim:eth1", "edge-router:eth2"]
+    - endpoints: ["edge-router:eth3", "web-server:eth1"]
