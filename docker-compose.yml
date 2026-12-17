@@ -145,12 +145,12 @@ services:
       - LLM_PROVIDER=${LLM_PROVIDER:-auto}
       - NMLAB_BASE_URL=${NMLAB_BASE_URL:-}
       - NMLAB_API_KEY=${NMLAB_API_KEY:-}
-      - NMLAB_MODEL=${NMLAB_MODEL:-qwen3.6:35b-a3b}
+      - NMLAB_MODEL=${NMLAB_MODEL:-nmlab-local-llm}
       - NMLAB_ENABLE_THINKING=${NMLAB_ENABLE_THINKING:-false}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:7b}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
       - EDGE_ROUTER_API_URL=http://172.28.0.10:9000
       - TRAFFIC_SIM_API_URL=http://172.28.0.12:9001
       - WEB_SERVER_URL=http://172.28.0.20:8000
@@ -163,6 +163,7 @@ services:
       - CHROMA_PERSIST_DIR=/shared_state/chroma_db
     ports:
       - "8501:8501"
+      - "9002:9002"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

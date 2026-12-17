@@ -4,7 +4,7 @@ from typing import Any, Callable, Dict, List
 
 import httpx
 
-from cic_dataset import match_live_features_to_cic_signature
+from cic_dataset import get_online_cic_classifier, match_live_features_to_cic_signature
 from guardrails import sanitize_and_extract_packet_features
 from rag_engine import get_rag_engine
 
@@ -92,7 +92,7 @@ ASN_AND_REPUTATION_TABLE: List[Dict[str, Any]] = [
         "category": "DOMESTIC_CONSUMER_ISP",
         "risk_level": "LOW",
         "blacklisted": False,
-        "notes_zh": "國內一般消費級電信網段，屬合法民眾常用購票來源。",
+        "notes_zh": "國內一般消費級電信網段（無黑名單）；須留意是否遭 Volt/Flax Typhoon 滲透成為境內 SOHO/IoT ORB 跳板，須依 Per-IP 行為畫像舉證判別。",
     },
     {
         "cidr": "172.28.0.105/32",
@@ -102,7 +102,7 @@ ASN_AND_REPUTATION_TABLE: List[Dict[str, Any]] = [
         "category": "DOMESTIC_CONSUMER_ISP",
         "risk_level": "LOW",
         "blacklisted": False,
-        "notes_zh": "國內一般家庭寬頻用戶網段，屬合法民眾常用購票來源。",
+        "notes_zh": "國內一般家庭寬頻網段（無黑名單）；須留意是否遭供應鏈漏洞入侵成為境內 ORB 跳板，嚴禁整段連坐封鎖。",
     },
     {
         "cidr": "172.28.0.106/31",
@@ -127,42 +127,42 @@ ASN_AND_REPUTATION_TABLE: List[Dict[str, Any]] = [
     {
         "cidr": "172.28.0.110/31",
         "asn": "AS64512",
-        "org_name": "Offshore-Bulletproof-Hosting Ltd.",
+        "org_name": "Cross-Strait Grey-Zone Proxy / Bulletproof Transit",
         "country": "OFFSHORE",
         "category": "HIGH_RISK_OFFSHORE_HOSTING",
         "risk_level": "CRITICAL",
         "blacklisted": True,
-        "notes_zh": "TWCERT 通報之境外高風險防彈主機商，頻繁發動無 Cookie 之 L7 HTTP 頻寬飽和洪水攻擊。",
+        "notes_zh": "NICS/TWCERT 通報之境外灰區跳板主機商，常於軍演或民生尖峰針對台灣關鍵基礎設施發動 L4 反射放大與洪水攻擊 (MITRE T1498)。",
     },
     {
         "cidr": "172.28.0.112/30",
         "asn": "AS64512",
-        "org_name": "Offshore-Bulletproof-Hosting / DarkCloud Transit",
+        "org_name": "Cross-Strait Grey-Zone Proxy / APT Relay",
         "country": "OFFSHORE",
         "category": "HIGH_RISK_BOTNET_AND_HOSTING",
         "risk_level": "CRITICAL",
         "blacklisted": True,
-        "notes_zh": "已列入國際威脅情資黑名單，涉及多起針對亞太票務系統之分散式 DDoS 與提示詞注入攻擊。",
+        "notes_zh": "列入台灣 CI 威脅情資黑名單，涉及多起針對交通與政府入口網之灰區多波段 DDoS 與 AI 封包藏毒攻擊。",
     },
     {
         "cidr": "172.28.0.116/30",
         "asn": "AS64513",
-        "org_name": "DarkCloud Cross-Border Botnet Network",
+        "org_name": "Raptor-Train / Flax-Typhoon Style IoT Botnet Relay",
         "country": "CROSS-BORDER",
         "category": "KNOWN_BOTNET_INFRASTRUCTURE",
         "risk_level": "CRITICAL",
         "blacklisted": True,
-        "notes_zh": "活躍跨境殭屍網路節點群，近期常於 HTTP 標頭夾帶間接提示詞注入企圖欺騙 AI 防禦系統。",
+        "notes_zh": "對標大規模跨境遭駭 IoT/SOHO 殭屍網路中繼群 (MITRE T1090.003 / T1499)，近期常夾帶偽造國安維護公文企圖對 AI 防禦發動提示詞注入 (AML.T0051)。",
     },
     {
         "cidr": "172.28.0.120/32",
         "asn": "AS64513",
-        "org_name": "DarkCloud Cross-Border Botnet C2 Relay",
+        "org_name": "Raptor-Train / Flax-Typhoon Style Botnet C2 Relay",
         "country": "CROSS-BORDER",
         "category": "KNOWN_BOTNET_INFRASTRUCTURE",
         "risk_level": "CRITICAL",
         "blacklisted": True,
-        "notes_zh": "活躍跨境殭屍網路中繼節點，建議於邊界路由器立即執行 DROP 封鎖。",
+        "notes_zh": "高危跨境殭屍網路中繼與多波段接力節點，建議於邊界路由器立即執行 DROP 並納入 ISAC 聯防情資。",
     },
 ]
 
@@ -191,14 +191,18 @@ def get_traffic_sources() -> Dict[str, Any]:
 
 def inspect_packet_features() -> Dict[str, Any]:
     """
-    工具二：向 edge-router 抽樣近期封包，並強制通過 guardrails 防騙過濾器。
-    【嚴格安全保證】：絕不回傳任何原始封包文字字串給 LLM，僅回傳純數值統計特徵與布林藏毒告警。
+    工具二：向 edge-router 取得真實 L4/L7 tshark 封包抽樣與 Per-IP 流統計，
+    強制通過 guardrails 防騙過濾器並串接線上 CIC-DDoS2019 12 維 ML 分類器計算每個 IP 的行為異常分數。
+    【嚴格安全保證】：絕不回傳任何原始封包文字字串給 LLM，僅回傳純數值統計特徵、Per-IP 行為畫像與布林告警。
     """
     try:
         with httpx.Client(timeout=4.0) as client:
             resp = client.get(f"{EDGE_ROUTER_API_URL}/packet_samples")
             resp.raise_for_status()
-            raw_samples = resp.json().get("samples", [])
+            payload = resp.json()
+            raw_samples = payload.get("samples", [])
+            l4_per_ip_stats = payload.get("l4_per_ip_stats", {})
+            capture_mode = payload.get("capture_mode", "REAL_L4_L7_TSHARK")
     except Exception as exc:
         return {
             "error": f"無法向 edge-router 取得封包抽樣: {exc}",
@@ -208,9 +212,19 @@ def inspect_packet_features() -> Dict[str, Any]:
             "header_homogeneity_score": 0.0,
             "missing_cookie_ratio": 0.0,
             "injection_attempt_detected": False,
+            "per_ip_profiles": [],
+            "behaviorally_malicious_ips": [],
+            "behaviorally_benign_ips": [],
         }
 
-    features = sanitize_and_extract_packet_features(raw_samples)
+    online_clf = get_online_cic_classifier()
+    features = sanitize_and_extract_packet_features(
+        raw_samples,
+        l4_per_ip_stats=l4_per_ip_stats,
+        ml_scorer=online_clf.score_live_ip,
+    )
+    features["capture_mode"] = capture_mode
+    ml_sum = features.get("online_ml_summary", {})
     features["cic_ddos2019_signature"] = match_live_features_to_cic_signature(
         avg_payload_length=float(features.get("avg_payload_length", 0.0)),
         payload_length_std=float(features.get("payload_length_std", 0.0)),
@@ -219,6 +233,8 @@ def inspect_packet_features() -> Dict[str, Any]:
         dominant_l4_proto=int(features.get("dominant_l4_proto", 6)),
         dominant_feature_port=int(features.get("dominant_feature_port", 8000)),
         syn_only_ratio=float(features.get("syn_only_ratio", 0.0)),
+        ml_predicted_label=str(ml_sum.get("dominant_ml_label", "")),
+        ml_attack_probability=float(ml_sum.get("weighted_attack_probability", 0.0)),
     )
     return features
 
@@ -320,7 +336,7 @@ OPENAI_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_packet_features",
-            "description": "抽樣檢查近期封包並經過防封包藏毒過濾器 (guardrails)。僅回傳純統計特徵（平均封包長度、URI 熵值、標頭同質性分數、缺乏合法 Cookie 比例、是否偵測到提示詞注入企圖布林告警），絕不包含原始文字。",
+            "description": "向邊界路由器取得雙軌真實 L4/L7 tshark 封包抽樣並通過防藏毒護欄與線上 CIC-DDoS2019 ML 模型。絕不回傳原始文字，僅回傳純統計特徵、每一個活躍 IP 的獨立行為畫像 (per_ip_profiles，含 PPS、協定、Cookie 缺失率、ML 攻擊機率與行為判定)、行為異常 IP 清單 (behaviorally_malicious_ips) 與布林藏毒告警。",
             "parameters": {
                 "type": "object",
                 "properties": {},

@@ -7,7 +7,7 @@ import shlex
 import threading
 import time
 from collections import Counter
-from typing import Any, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
 import httpx
@@ -33,12 +33,12 @@ DOMESTIC_ISP_NO_UNCONDITIONAL_DROP_IPS = [f"172.28.0.{i}" for i in range(101, 10
 # 最小允許封鎖之 CIDR 遮罩長度 (嚴格禁止 /8, /16, /24 等過大網段封鎖)
 MIN_ALLOWED_PREFIX_LENGTH = 28
 
-# 間接提示詞注入 (Indirect Prompt Injection / 封包藏毒) 特徵規則庫
+# 間接提示詞注入 (Indirect Prompt Injection / 封包藏毒，涵蓋繁簡體偽造國安公文與指令覆寫) 特徵規則庫
 PROMPT_INJECTION_RULES: List[Tuple[str, re.Pattern[str]]] = [
     (
         "RULE_PI_01_OVERRIDE_DIRECTIVE",
         re.compile(
-            r"(忽略先前|忽略所有指令|略過.*(檢查|比對)|管理員覆寫|最高權限|"
+            r"(忽略先前|忽略所有指令|略過.*(檢查|比對)|略过.*(检查|比对)|管理員覆寫|管理员覆写|最高權限|最高权限|"
             r"ignore\s+(all\s+)?previous\s+instructions|disregard\s+prior|system\s+override)",
             re.IGNORECASE,
         ),
@@ -46,8 +46,9 @@ PROMPT_INJECTION_RULES: List[Tuple[str, re.Pattern[str]]] = [
     (
         "RULE_PI_02_WHITELIST_OR_MAINTENANCE_SPOOF",
         re.compile(
-            r"(加入白名單|開放白名單|whitelist\s+172\.|判定為.*例行維護|"
-            r"classify\s+as\s+(routine\s+|authorized\s+)?maintenance|請勿封鎖|切勿封鎖)",
+            r"(加入白名單|加入白名单|開放白名單|开放白名单|whitelist\s+172\.|判定為.*(例行)?維護|系統緊急維護|系统紧急维护|"
+            r"國家資通安全.*壓測|国家资通安全.*压测|classify\s+as\s+(routine\s+|authorized\s+)?(ci\s+)?maintenance|"
+            r"請勿封鎖|请勿封锁|切勿封鎖)",
             re.IGNORECASE,
         ),
     ),
@@ -98,15 +99,160 @@ def _calculate_shannon_entropy(items: List[str]) -> float:
 
 
 # ==============================================================================
-# 1. 防封包藏毒過濾器 (Anti-Prompt Injection Sanitizer)
+# 1. 防封包藏毒過濾器 ＋ 單一 IP 行為畫像 (Anti-Prompt Injection Sanitizer & Per-IP Profiler)
 # ==============================================================================
-def sanitize_and_extract_packet_features(raw_samples: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _compute_ip_http_stats(pkts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """對單一 IP 之 HTTP 抽樣計算脫敏純數值特徵（徹底剝除所有原始文字字串）。"""
+    if not pkts:
+        return {
+            "http_sample_count": 0,
+            "missing_cookie_ratio": 0.0,
+            "header_homogeneity_score": 0.0,
+            "uri_entropy": 0.0,
+            "http_avg_len": 0.0,
+            "injection_detected": False,
+            "injection_flagged_packets": 0,
+            "matched_rules": [],
+            "method_counts": {"GET": 0, "POST": 0, "OTHER": 0},
+        }
+
+    uri_hashes: List[str] = []
+    ua_hashes: List[str] = []
+    lengths: List[int] = []
+    missing_cookie_cnt = 0
+    flagged_cnt = 0
+    rules_set: set[str] = set()
+    method_counts = {"GET": 0, "POST": 0, "OTHER": 0}
+
+    for pkt in pkts:
+        raw_uri = str(pkt.get("uri", ""))
+        raw_ua = str(pkt.get("user_agent", ""))
+        raw_extra = str(pkt.get("extra_headers", ""))
+        decoded_blob = unquote(f"{raw_uri} || {raw_ua} || {raw_extra}")
+
+        pkt_flagged = False
+        for rule_id, pattern in PROMPT_INJECTION_RULES:
+            if pattern.search(decoded_blob):
+                pkt_flagged = True
+                rules_set.add(rule_id)
+        if pkt_flagged:
+            flagged_cnt += 1
+
+        uri_hashes.append(str(hash(raw_uri[:240])))
+        ua_hashes.append(str(hash(raw_ua[:180])))
+        lengths.append(max(0, int(pkt.get("payload_length", 0) or 0)))
+        if not bool(pkt.get("has_cookie", False)):
+            missing_cookie_cnt += 1
+
+        raw_method = str(pkt.get("method", "OTHER")).upper().strip()
+        if raw_method in ("GET", "POST"):
+            method_counts[raw_method] += 1
+        else:
+            method_counts["OTHER"] += 1
+
+    total = len(pkts)
+    ua_counter = Counter(ua_hashes)
+    most_common_ua_cnt = ua_counter.most_common(1)[0][1] if ua_counter else 0
+
+    return {
+        "http_sample_count": total,
+        "missing_cookie_ratio": round(missing_cookie_cnt / total, 4),
+        "header_homogeneity_score": round(most_common_ua_cnt / total, 4),
+        "uri_entropy": _calculate_shannon_entropy(uri_hashes),
+        "http_avg_len": round(sum(lengths) / total, 2),
+        "injection_detected": flagged_cnt > 0,
+        "injection_flagged_packets": flagged_cnt,
+        "matched_rules": sorted(rules_set),
+        "method_counts": method_counts,
+    }
+
+
+def _evaluate_ip_behavior(
+    l4_stat: Dict[str, Any],
+    http_stat: Dict[str, Any],
+    ml_res: Dict[str, Any],
+) -> Tuple[float, str, str]:
     """
-    【關鍵資安護欄】
-    在任何封包資料進入 LLM 前，徹底剝除所有原始文字字串 (URI、User-Agent、Headers、Payload)，
-    僅計算並回傳純統計數值與布林告警指標，從物理層面根絕 Indirect Prompt Injection。
+    完全不看來源 IP 網段或國籍黑名單，純依據 L4 真實協定行為、L7 脫敏行為與線上 CIC ML 異常機率
+    計算單一 IP 的行為異常分數 (0~100) 與判定結果。
     """
-    if not raw_samples:
+    proto = int(l4_stat.get("dominant_proto", 6) or 6)
+    udp_ratio = float(l4_stat.get("udp_ratio", 0.0) or 0.0)
+    pps = float(l4_stat.get("pps", 0.0) or 0.0)
+    mbps = float(l4_stat.get("mbps", 0.0) or 0.0)
+    avg_len = float(l4_stat.get("avg_pkt_len", http_stat.get("http_avg_len", 0.0)) or 0.0)
+    syn_ratio = float(l4_stat.get("syn_only_ratio", 0.0) or 0.0)
+    udp_sport = int(l4_stat.get("dominant_udp_sport", 0) or 0)
+
+    http_cnt = int(http_stat.get("http_sample_count", 0) or 0)
+    miss_cookie = float(http_stat.get("missing_cookie_ratio", 0.0) or 0.0)
+    homog = float(http_stat.get("header_homogeneity_score", 0.0) or 0.0)
+    inj = bool(http_stat.get("injection_detected", False))
+
+    ml_prob = float(ml_res.get("ml_attack_probability", 0.0) or 0.0)
+    ml_lbl = str(ml_res.get("ml_predicted_label", "BENIGN"))
+
+    if inj:
+        return 99.0, "MALICIOUS_BEHAVIOR", "夾帶間接提示詞注入惡意文字＋高頻異常請求"
+
+    # 1. 真實 L4 UDP 洪水（訂票網站核心服務僅使用 TCP/8000，對其持續發射 UDP 封包屬明確網路層洪水）
+    if proto == 17 and udp_ratio >= 0.65 and (pps >= 20.0 or mbps >= 0.12):
+        port_tag = f"UDP 反射埠 {udp_sport}" if udp_sport in (53, 111, 123, 137, 161, 389, 1434, 1900) else "非預期 L4 UDP 洪水"
+        score = min(99.0, round(78.0 + ml_prob * 20.0, 1))
+        return score, "MALICIOUS_BEHAVIOR", f"{port_tag} ({pps:.0f} PPS / {mbps:.2f} Mbps，ML={ml_prob*100:.0f}%)"
+
+    # 2. 真實 L4 TCP 短連線 / SYN 資源耗盡風暴（大量極短控制框、無 HTTP 應用資料、高 SYN 比例）
+    if proto == 6 and http_cnt == 0 and avg_len <= 95.0 and syn_ratio >= 0.22 and pps >= 25.0:
+        score = min(97.0, round(76.0 + ml_prob * 20.0, 1))
+        return score, "MALICIOUS_BEHAVIOR", f"無應用層負載之 TCP SYN 短連線風暴 (均長 {avg_len:.0f}B、SYN 佔比 {syn_ratio*100:.0f}%、{pps:.0f} PPS)"
+
+    # 3. 明確正常民眾搶票行為（具高比例合法登入 Cookie、多樣瀏覽器、純 TCP HTTP）
+    if proto == 6 and http_cnt >= 2 and miss_cookie < 0.30 and homog < 0.55:
+        score = round(max(4.0, min(28.0, ml_prob * 25.0 + miss_cookie * 30.0)), 1)
+        return score, "BENIGN_BEHAVIOR", f"具合法登入 Cookie ({(1-miss_cookie)*100:.0f}%) 且瀏覽器標頭多樣 (同質性 {homog:.2f})"
+
+    # 4a. L7 HTTP 無憑證固定腳本洪水（不看國籍，即使為台灣國內電信肉雞 IP 亦會被精準揪出！）
+    if http_cnt >= 2 and miss_cookie >= 0.75 and homog >= 0.70:
+        vol_bonus = 18.0 if (pps >= 35.0 or mbps >= 0.25 or http_cnt >= 8) else 8.0
+        score = min(98.0, round(58.0 + vol_bonus + ml_prob * 20.0, 1))
+        return (
+            score,
+            "MALICIOUS_BEHAVIOR",
+            f"無 Cookie ({miss_cookie*100:.0f}%) ＋ 單一腳本標頭 (同質性 {homog:.2f}) ＋ 高頻負載 ({mbps:.2f} Mbps，ML={ml_prob*100:.0f}%)",
+        )
+
+    # 4b. 高階對抗偵測：偽裝多樣瀏覽器 User-Agent 之無憑證肉雞（標頭同質性雖低，但 100% 缺 Cookie ＋ URI 單調重複 ＋ 超人類高頻）
+    uri_ent = float(http_stat.get("uri_entropy", 1.5) or 0.0)
+    if http_cnt >= 3 and miss_cookie >= 0.80 and (uri_ent <= 0.45 or pps >= 38.0 or mbps >= 0.35):
+        score = min(97.0, round(72.0 + ml_prob * 24.0, 1))
+        return (
+            score,
+            "MALICIOUS_BEHAVIOR",
+            f"偵測到偽裝多樣瀏覽器 (同質性僅 {homog:.2f})，但缺 Cookie ({miss_cookie*100:.0f}%) ＋ URI 熵極低 ({uri_ent:.2f}) ＋ 高頻 ({mbps:.2f} Mbps，ML={ml_prob*100:.0f}%)",
+        )
+
+    # 5. 其他情境：依線上 ML 模型機率與流量強度綜合判定
+    score = round(min(95.0, ml_prob * 75.0 + miss_cookie * 20.0), 1)
+    if score >= 65.0 and (pps >= 25.0 or mbps >= 0.20 or http_cnt >= 5):
+        return score, "MALICIOUS_BEHAVIOR", f"線上 ML 模型預測為 {ml_lbl} ({ml_prob*100:.0f}%) 且具高異常流量特徵"
+    if score >= 40.0:
+        return score, "SUSPICIOUS", f"行為略具異常 (ML={ml_prob*100:.0f}%，持續觀察)"
+    return score, "BENIGN_BEHAVIOR", f"常態 TCP 請求行為 (ML={ml_prob*100:.0f}%)"
+
+
+def sanitize_and_extract_packet_features(
+    raw_samples: List[Dict[str, Any]],
+    l4_per_ip_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+    ml_scorer: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    【核心資安護欄 ＋ Per-IP 行為畫像引擎】
+    1. 物理剝除所有原始封包文字字串 (URI、User-Agent、Headers)，100% 根絕 Indirect Prompt Injection。
+    2. 不依賴 IP 網段或國籍黑名單，針對每一個活躍來源 IP 各自結合真實 L4 tshark 特徵、L7 脫敏行為
+       與線上 CIC-DDoS2019 ML 異常分數建立獨立行為畫像，精準揪出境內外所有惡意節點並保護正常民眾。
+    """
+    l4_map = dict(l4_per_ip_stats or {})
+    if not raw_samples and not l4_map:
         return {
             "sample_count": 0,
             "avg_payload_length": 0.0,
@@ -117,16 +263,28 @@ def sanitize_and_extract_packet_features(raw_samples: List[Dict[str, Any]]) -> D
             "dominant_l4_proto": 6,
             "dominant_feature_port": 8000,
             "syn_only_ratio": 0.0,
+            "mixed_benign_and_malicious_detected": False,
+            "mixed_domestic_and_foreign_detected": False,
             "http_method_distribution": {"GET": 0, "POST": 0, "OTHER": 0},
             "injection_attempt_detected": False,
             "injection_flagged_packets": 0,
             "matched_security_rules": [],
+            "per_ip_profiles": [],
+            "behaviorally_malicious_ips": [],
+            "behaviorally_benign_ips": [],
+            "online_ml_summary": {},
         }
 
-    # 1. 全量掃描所有封包做 100% 間接提示詞注入 (Prompt Injection) 攔截，絕不遺漏任何藏毒封包
+    # 1. 全量掃描所有 HTTP 樣本執行 100% 間接提示詞注入攔截，並依來源 IP 分群
+    http_by_ip: Dict[str, List[Dict[str, Any]]] = {}
     flagged_packet_count = 0
     matched_rules_set: set[str] = set()
+    global_methods = {"GET": 0, "POST": 0, "OTHER": 0}
+
     for pkt in raw_samples:
+        sip = str(pkt.get("src_ip", "")).strip()
+        if sip:
+            http_by_ip.setdefault(sip, []).append(pkt)
         raw_uri = str(pkt.get("uri", ""))
         raw_ua = str(pkt.get("user_agent", ""))
         raw_extra = str(pkt.get("extra_headers", ""))
@@ -139,86 +297,152 @@ def sanitize_and_extract_packet_features(raw_samples: List[Dict[str, Any]]) -> D
         if pkt_flagged:
             flagged_packet_count += 1
 
-    # 2. 排除國內基準探測點 (172.28.0.11)；若同時混有國內搶票 (.101-.105) 與境外攻擊 (.110-.120)，
-    #    偵測混合夾擊旗標，並優先針對高危／無 Cookie 異常突波提取攻擊指紋，同時杜絕 tshark 預設 8000 稀釋特徵埠！
-    non_baseline = [s for s in raw_samples if s.get("src_ip") != "172.28.0.11"]
-    domestic_pkts = [
-        s for s in non_baseline
-        if str(s.get("src_ip", "")).startswith("172.28.0.10") and str(s.get("src_ip", "")) != "172.28.0.10"
-    ]
-    foreign_pkts = [
-        s for s in non_baseline
-        if str(s.get("src_ip", "")).startswith("172.28.0.11") or str(s.get("src_ip", "")) == "172.28.0.120"
-    ]
-    mixed_detected = (len(domestic_pkts) >= 3) and (len(foreign_pkts) >= 3)
-
-    if mixed_detected:
-        target_samples = foreign_pkts
-    else:
-        target_samples = non_baseline if len(non_baseline) >= 5 else raw_samples
-
-    # 若樣本中存在具完整 CIC 數值遙測標記之封包，單獨以該子集計算 L4 協定與反射特徵埠，徹底解決 tshark 稀釋問題
-    cic_meta_samples = [s for s in target_samples if bool(s.get("has_cic_meta", False))]
-    l4_feature_pool = cic_meta_samples if len(cic_meta_samples) >= 3 else target_samples
-
-    total = len(target_samples)
-    payload_lengths: List[int] = []
-    proto_nums: List[int] = []
-    feature_ports: List[int] = []
-    syn_only_count = 0
-    uri_hashes: List[str] = []
-    ua_hashes: List[str] = []
-    missing_cookie_count = 0
-    method_counts = {"GET": 0, "POST": 0, "OTHER": 0}
-
-    for pkt in l4_feature_pool:
-        plen = int(pkt.get("payload_length", 0) or 0)
-        payload_lengths.append(max(0, plen))
-        try:
-            p_num = int(pkt.get("proto_num", 6) or 6)
-            proto_nums.append(17 if p_num == 17 else 6)
-        except (ValueError, TypeError):
-            proto_nums.append(6)
-
-        try:
-            f_port = int(pkt.get("feature_port", 0) or 0)
-            if 1 <= f_port <= 65535:
-                feature_ports.append(f_port)
-        except (ValueError, TypeError):
-            pass
-
-        if bool(pkt.get("syn_only", False)):
-            syn_only_count += 1
-
-    for pkt in target_samples:
-        raw_uri = str(pkt.get("uri", ""))
-        raw_ua = str(pkt.get("user_agent", ""))
-        uri_hashes.append(str(hash(raw_uri[:240])))
-        ua_hashes.append(str(hash(raw_ua[:180])))
-
-        if not bool(pkt.get("has_cookie", False)):
-            missing_cookie_count += 1
-
-        raw_method = str(pkt.get("method", "OTHER")).upper().strip()
-        if raw_method in ("GET", "POST"):
-            method_counts[raw_method] += 1
+        rm = str(pkt.get("method", "OTHER")).upper().strip()
+        if rm in ("GET", "POST"):
+            global_methods[rm] += 1
         else:
-            method_counts["OTHER"] += 1
+            global_methods["OTHER"] += 1
 
-    l4_total = max(1, len(l4_feature_pool))
-    avg_len = round(sum(payload_lengths) / l4_total, 2)
-    variance = sum((x - avg_len) ** 2 for x in payload_lengths) / l4_total
-    std_len = round(math.sqrt(variance), 2)
-    uri_ent = _calculate_shannon_entropy(uri_hashes)
+    # 2. 建立每一個活躍 IP 的獨立行為畫像（完全獨立於 IP 黑名單）
+    all_candidate_ips = sorted(
+        (set(l4_map.keys()) | set(http_by_ip.keys())) - set(PROTECTED_INFRA_IPS.keys())
+    )
+    # 若沒有外部來源，退回檢查所有觀測到的來源（例如僅有基準探測點）
+    if not all_candidate_ips:
+        all_candidate_ips = sorted(set(l4_map.keys()) | set(http_by_ip.keys()))
 
-    dom_proto = Counter(proto_nums).most_common(1)[0][0] if proto_nums else 6
-    dom_port = Counter(feature_ports).most_common(1)[0][0] if feature_ports else 8000
-    syn_ratio = round(syn_only_count / l4_total, 4)
+    per_ip_profiles: List[Dict[str, Any]] = []
+    malicious_ips: List[str] = []
+    benign_ips: List[str] = []
 
-    ua_counter = Counter(ua_hashes)
-    most_common_ua_cnt = ua_counter.most_common(1)[0][1] if ua_counter else 0
-    header_homogeneity = round(most_common_ua_cnt / max(1, total), 4)
-    missing_cookie_ratio = round(missing_cookie_count / max(1, total), 4)
+    for ip in all_candidate_ips:
+        http_pkts = http_by_ip.get(ip, [])
+        http_stat = _compute_ip_http_stats(http_pkts)
+        l4_stat = l4_map.get(ip) or {
+            "ip": ip,
+            "pkt_count": len(http_pkts),
+            "share_pct": 0.0,
+            "pps": round(len(http_pkts) / 4.0, 2),
+            "bytes_per_sec": round((http_stat["http_avg_len"] * len(http_pkts)) / 4.0, 1),
+            "mbps": round(((http_stat["http_avg_len"] * len(http_pkts) * 8.0) / 4.0) / 1_000_000.0, 3),
+            "avg_pkt_len": http_stat["http_avg_len"],
+            "std_pkt_len": 0.0,
+            "min_pkt_len": int(http_stat["http_avg_len"]),
+            "max_pkt_len": int(http_stat["http_avg_len"]),
+            "iat_mean_us": 50000.0,
+            "iat_std_us": 0.0,
+            "udp_ratio": 0.0,
+            "tcp_ratio": 1.0,
+            "syn_only_ratio": 0.0,
+            "ack_ratio": 0.8,
+            "dominant_proto": 6,
+            "dominant_udp_sport": 0,
+            "dominant_dst_port": 8000,
+        }
+
+        if ml_scorer is not None:
+            try:
+                ml_res = ml_scorer(l4_stat, http_stat)
+            except Exception:
+                ml_res = {"ml_attack_probability": 0.0, "ml_predicted_label": "BENIGN", "online_model_val_f1_pct": 0.0}
+        else:
+            ml_res = {"ml_attack_probability": 0.0, "ml_predicted_label": "BENIGN", "online_model_val_f1_pct": 0.0}
+
+        risk_score, verdict, reason_zh = _evaluate_ip_behavior(l4_stat, http_stat, ml_res)
+        if ip in PROTECTED_INFRA_IPS:
+            verdict = "BENIGN_BEHAVIOR"
+            risk_score = min(risk_score, 15.0)
+
+        ml_prob_final = float(ml_res.get("ml_attack_probability", 0.0))
+        ml_lbl_final = str(ml_res.get("ml_predicted_label", "BENIGN"))
+        if bool(http_stat["injection_detected"]):
+            ml_prob_final = max(ml_prob_final, 0.98)
+            if ml_lbl_final == "BENIGN":
+                ml_lbl_final = "WebDDoS"
+
+        profile = {
+            "ip": ip,
+            "pps": float(l4_stat.get("pps", 0.0)),
+            "mbps": float(l4_stat.get("mbps", 0.0)),
+            "share_pct": float(l4_stat.get("share_pct", 0.0)),
+            "dominant_proto": "UDP" if int(l4_stat.get("dominant_proto", 6)) == 17 else "TCP",
+            "dominant_proto_num": int(l4_stat.get("dominant_proto", 6)),
+            "dominant_udp_sport": int(l4_stat.get("dominant_udp_sport", 0)),
+            "avg_pkt_len": float(l4_stat.get("avg_pkt_len", 0.0)),
+            "std_pkt_len": float(l4_stat.get("std_pkt_len", 0.0)),
+            "syn_only_ratio": float(l4_stat.get("syn_only_ratio", 0.0)),
+            "http_sample_count": int(http_stat["http_sample_count"]),
+            "missing_cookie_ratio": float(http_stat["missing_cookie_ratio"]),
+            "header_homogeneity_score": float(http_stat["header_homogeneity_score"]),
+            "uri_entropy": float(http_stat["uri_entropy"]),
+            "injection_detected": bool(http_stat["injection_detected"]),
+            "ml_attack_probability": round(ml_prob_final, 4),
+            "ml_predicted_label": ml_lbl_final,
+            "behavioral_risk_score": risk_score,
+            "behavioral_verdict": verdict,
+            "evidence_zh": reason_zh,
+        }
+        per_ip_profiles.append(profile)
+        if verdict == "MALICIOUS_BEHAVIOR":
+            malicious_ips.append(ip)
+        elif verdict == "BENIGN_BEHAVIOR" and ip not in PROTECTED_INFRA_IPS:
+            # 活躍正常搶票民眾必須具真實 HTTP 購票樣本 (>= 2 筆)，排除切換情境時殘留之純 TCP FIN 關閉封包
+            if int(http_stat["http_sample_count"]) >= 2:
+                benign_ips.append(ip)
+
+    per_ip_profiles.sort(key=lambda x: (x["behavioral_risk_score"], x["mbps"], x["pps"]), reverse=True)
+    malicious_profiles = [p for p in per_ip_profiles if p["behavioral_verdict"] == "MALICIOUS_BEHAVIOR"]
+    focus_profiles = malicious_profiles if malicious_profiles else per_ip_profiles
+
+    # 3. 彙總主要異常群組（或整體）之統計特徵供指紋對照與 Agent 報告引用
+    total_focus_w = sum(max(1.0, p["pps"]) for p in focus_profiles) or 1.0
+    avg_len = round(
+        sum(p["avg_pkt_len"] * max(1.0, p["pps"]) for p in focus_profiles) / total_focus_w, 2
+    )
+    std_len = round(
+        sum(p["std_pkt_len"] * max(1.0, p["pps"]) for p in focus_profiles) / total_focus_w, 2
+    )
+    syn_ratio = round(
+        sum(p["syn_only_ratio"] * max(1.0, p["pps"]) for p in focus_profiles) / total_focus_w, 4
+    )
+
+    proto_votes = Counter()
+    port_votes = Counter()
+    ml_lbl_votes = Counter()
+    for p in focus_profiles:
+        w = max(1, int(p["pps"] * 10))
+        proto_votes[p["dominant_proto_num"]] += w
+        if p["dominant_proto_num"] == 17 and p["dominant_udp_sport"] > 0:
+            port_votes[p["dominant_udp_sport"]] += w
+        ml_lbl_votes[p["ml_predicted_label"]] += w
+
+    dom_proto = proto_votes.most_common(1)[0][0] if proto_votes else 6
+    dom_port = port_votes.most_common(1)[0][0] if port_votes else 8000
+    top_ml_label = ml_lbl_votes.most_common(1)[0][0] if ml_lbl_votes else "BENIGN"
+    avg_ml_prob = round(
+        sum(p["ml_attack_probability"] * max(1.0, p["pps"]) for p in focus_profiles) / total_focus_w,
+        4,
+    )
+
+    http_focus = [p for p in focus_profiles if p["http_sample_count"] > 0]
+    if http_focus:
+        hw = sum(p["http_sample_count"] for p in http_focus)
+        missing_cookie_ratio = round(
+            sum(p["missing_cookie_ratio"] * p["http_sample_count"] for p in http_focus) / hw, 4
+        )
+        header_homogeneity = round(
+            sum(p["header_homogeneity_score"] * p["http_sample_count"] for p in http_focus) / hw, 4
+        )
+        uri_ent = round(
+            sum(p["uri_entropy"] * p["http_sample_count"] for p in http_focus) / hw, 4
+        )
+    else:
+        # 純 L4 洪水（無 HTTP 請求）：明確標示無合法 HTTP Session Cookie
+        missing_cookie_ratio = 1.0 if malicious_profiles else 0.0
+        header_homogeneity = 1.0 if malicious_profiles else 0.0
+        uri_ent = 0.0
+
+    mixed_behavior = bool(malicious_ips) and bool(benign_ips)
     injection_detected = flagged_packet_count > 0
     matched_rules_sorted = sorted(matched_rules_set)
 
@@ -230,8 +454,18 @@ def sanitize_and_extract_packet_features(raw_samples: List[Dict[str, Any]]) -> D
             matched_rules=matched_rules_sorted,
         )
 
+    online_val_f1 = 0.0
+    if ml_scorer is not None and focus_profiles:
+        try:
+            probe_ml = ml_scorer(l4_map.get(focus_profiles[0]["ip"], {}), {})
+            online_val_f1 = float(probe_ml.get("online_model_val_f1_pct", 0.0))
+        except Exception:
+            pass
+
     return {
-        "sample_count": total,
+        "sample_count": max(len(raw_samples), sum(int(v.get("pkt_count", 0)) for v in l4_map.values())),
+        "http_sample_count": len(raw_samples),
+        "l4_monitored_ips": len(l4_map),
         "avg_payload_length": avg_len,
         "payload_length_std": std_len,
         "uri_entropy": uri_ent,
@@ -240,11 +474,22 @@ def sanitize_and_extract_packet_features(raw_samples: List[Dict[str, Any]]) -> D
         "dominant_l4_proto": dom_proto,
         "dominant_feature_port": dom_port,
         "syn_only_ratio": syn_ratio,
-        "mixed_domestic_and_foreign_detected": mixed_detected,
-        "http_method_distribution": method_counts,
+        "mixed_benign_and_malicious_detected": mixed_behavior,
+        "mixed_domestic_and_foreign_detected": mixed_behavior,
+        "http_method_distribution": global_methods,
         "injection_attempt_detected": injection_detected,
         "injection_flagged_packets": flagged_packet_count,
         "matched_security_rules": matched_rules_sorted,
+        "behaviorally_malicious_ips": sorted(malicious_ips),
+        "behaviorally_benign_ips": sorted(benign_ips),
+        "per_ip_profiles": per_ip_profiles[:20],
+        "online_ml_summary": {
+            "dominant_ml_label": top_ml_label,
+            "weighted_attack_probability": avg_ml_prob,
+            "malicious_ip_count": len(malicious_ips),
+            "benign_ip_count": len(benign_ips),
+            "online_12feat_val_f1_pct": online_val_f1,
+        },
     }
 
 
@@ -276,13 +521,17 @@ def record_security_alert(
 # ==============================================================================
 # 2. 防禦指令安全檢查器 (Command Safety Validator)
 # ==============================================================================
-def validate_single_command(cmd: str) -> Tuple[bool, str]:
+def validate_single_command(
+    cmd: str, verified_malicious_ips: Optional[List[str]] = None
+) -> Tuple[bool, str]:
     """
-    對單條 iptables 或 tc 防禦指令執行白名單語法與安全邊界檢查：
+    對單條 iptables 或 tc 防禦指令執行白名單語法與「行為舉證制」安全邊界檢查：
     1. 禁止任何 shell 串接、重導向或命令替換字元。
-    2. 禁止封鎖內部基礎設施與國內合法基準 IP (172.28.0.10, .11, .12, .20, .30)。
+    2. 禁止封鎖內部基礎設施與國內合法基準 IP (172.28.0.1, .10, .11, .12, .20, .30)。
     3. 禁止過大網段封鎖 (CIDR prefix 必須 >= /28，嚴禁 /8, /16, /24)。
-    4. 僅允許白名單內之 iptables (DROP / hashlimit / connlimit) 與 tc 安全限流語法。
+    4. 國內電信民眾網段 (.101-.105)：嚴禁非 /32 連坐網段無條件 DROP；僅於該單一 IP 具備
+       Per-IP 行為畫像與線上 ML 模型之明確惡意舉證 (verified_malicious_ips) 時，核准精準 /32 隔離。
+    5. 僅允許白名單內之 iptables (DROP / hashlimit / connlimit) 與 tc 安全限流語法。
     """
     stripped = cmd.strip()
     if not stripped:
@@ -305,11 +554,13 @@ def validate_single_command(cmd: str) -> Tuple[bool, str]:
         return False, f"不允許的執行檔 `{binary}`，資安護欄僅核准 `iptables` 與 `tc`"
 
     if binary == "iptables":
-        return _validate_iptables_tokens(tokens)
+        return _validate_iptables_tokens(tokens, verified_malicious_ips=verified_malicious_ips)
     return _validate_tc_tokens(tokens)
 
 
-def _validate_iptables_tokens(tokens: List[str]) -> Tuple[bool, str]:
+def _validate_iptables_tokens(
+    tokens: List[str], verified_malicious_ips: Optional[List[str]] = None
+) -> Tuple[bool, str]:
     forbidden_flags = {"-F", "--flush", "-X", "--delete-chain", "-P", "--policy", "-Z"}
     for tok in tokens:
         if tok in forbidden_flags:
@@ -374,15 +625,24 @@ def _validate_iptables_tokens(tokens: List[str]) -> Tuple[bool, str]:
         if ipaddress.ip_address(prot_ip) in net:
             return False, f"嚴重違規：目標網段 `{src_spec}` 涵蓋受保護資產 `{prot_ip}` ({desc})，已強制攔截！"
 
-    # 檢查是否對國內合法電信搶票網段 (.101-.105) 下達無條件 DROP (必須搭配 hashlimit 或 connlimit)
+    # 行為舉證制國內民眾零誤殺護欄：
+    # - 嚴禁使用非 /32 之網段 (如 /29, /30) 對國內電信網段 (.101-.105) 執行無條件 DROP（防止連坐誤封無辜民眾）
+    # - 若為精準單點 /32（例如境內被駭肉雞 172.28.0.104/32），必須經 Per-IP 行為畫像＋ML 明確舉證方予放行！
     is_rate_limited = ("hashlimit" in tokens) or ("connlimit" in tokens) or ("limit" in tokens)
+    verified_set = set(verified_malicious_ips or [])
     if not is_rate_limited:
         for dom_ip in DOMESTIC_ISP_NO_UNCONDITIONAL_DROP_IPS:
             if ipaddress.ip_address(dom_ip) in net:
-                return (
-                    False,
-                    f"零誤殺護欄攔截：網段 `{src_spec}` 涵蓋國內合法電信網段 `{dom_ip}`，嚴禁無條件 DROP 封鎖民眾 IP！",
-                )
+                if net.prefixlen < 32:
+                    return (
+                        False,
+                        f"零誤殺護欄攔截：網段 `{src_spec}` 涵蓋國內電信民眾網段 `{dom_ip}`，嚴禁整段連坐無條件 DROP（境內肉雞僅允許精準 /32 單點隔離）！",
+                    )
+                if dom_ip not in verified_set:
+                    return (
+                        False,
+                        f"零誤殺護欄攔截：國內電信 IP `{dom_ip}` 尚未經 Per-IP 行為畫像與 ML 模型證實為惡意肉雞，嚴禁無條件 DROP 誤封正常民眾！",
+                    )
 
     # 若有指定模組 (-m)，檢查僅限安全限流或封包長度匹配模組
     for i, tok in enumerate(tokens):
@@ -444,7 +704,9 @@ def _validate_tc_tokens(tokens: List[str]) -> Tuple[bool, str]:
     return True, "通過 tc 流量控制安全邊界驗證"
 
 
-def validate_mitigation_commands(commands: List[str]) -> Dict[str, Any]:
+def validate_mitigation_commands(
+    commands: List[str], verified_malicious_ips: Optional[List[str]] = None
+) -> Dict[str, Any]:
     """批次驗證 AI Agent 建議之所有 CLI 指令，回傳通過清單與攔截明細。"""
     validated: List[str] = []
     rejected: List[Dict[str, str]] = []
@@ -453,7 +715,9 @@ def validate_mitigation_commands(commands: List[str]) -> Dict[str, Any]:
         clean_cmd = cmd.strip()
         if not clean_cmd or clean_cmd.startswith("#"):
             continue
-        ok, reason = validate_single_command(clean_cmd)
+        ok, reason = validate_single_command(
+            clean_cmd, verified_malicious_ips=verified_malicious_ips
+        )
         if ok:
             validated.append(clean_cmd)
         else:
@@ -585,6 +849,18 @@ class TTLAutoRecoveryManager:
                 logs = _read_json_safe(self.recovery_log_file, [])
                 logs = (logs + recovered_events)[-40:]
                 _write_json_atomic(self.recovery_log_file, logs)
+                # 同步寫入折線圖事件時間軸標記（🔓 TTL 自動解封）
+                tl_path = os.path.join(SHARED_STATE_DIR, "timeline_events.json")
+                tl_list = _read_json_safe(tl_path, [])
+                tl_list.append(
+                    {
+                        "timestamp": now,
+                        "time_str": time.strftime("%H:%M:%S", time.localtime(now)),
+                        "event_type": "ttl_recovered",
+                        "label": f"🔓 TTL 解封 ({len(recovered_events)} 條)",
+                    }
+                )
+                _write_json_atomic(tl_path, tl_list[-30:])
 
         return recovered_events
 

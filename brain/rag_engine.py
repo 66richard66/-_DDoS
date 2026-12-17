@@ -34,6 +34,8 @@ DOMAIN_KEYWORDS = [
     "cic", "ddos2019", "cic-ddos2019", "cicflowmeter", "webddos", "drdos", "benign", "iat",
     "drdos_dns", "drdos_ntp", "drdos_ldap", "drdos_mssql", "drdos_snmp", "drdos_ssdp", "drdos_netbios",
     "portmap", "tftp", "syn", "udp", "udplag", "reflection", "exploitation", "反射放大", "資源耗盡",
+    "orb", "volt", "flax", "typhoon", "海纜", "降載", "灰區", "nics", "twcert", "isac",
+    "mitre", "t1090", "t1498", "t1499", "aml.t0051", "主權", "關鍵基礎設施", "境內肉雞",
 ]
 
 
@@ -104,17 +106,25 @@ class RAGEngine:
 
     def __init__(self, docs_dir: str = RAG_DOCS_DIR, persist_dir: str = CHROMA_PERSIST_DIR) -> None:
         self.docs_dir = docs_dir
+        self.persist_dir = persist_dir
         if not os.path.isdir(self.docs_dir):
             fallback_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "rag_docs"))
             if os.path.isdir(fallback_dir):
                 self.docs_dir = fallback_dir
 
         self.embedding_fn = TraditionalChineseLocalEmbeddingFunction(dim=384)
+        self._init_collection(use_ephemeral=False)
+
+    def _init_collection(self, use_ephemeral: bool = False) -> None:
+        """初始化或自癒重建 ChromaDB Collection（防止跨行程更新或索引目錄重置造成 InvalidCollectionException）。"""
         chroma_settings = Settings(anonymized_telemetry=False)
-        try:
-            os.makedirs(persist_dir, exist_ok=True)
-            self.client = chromadb.PersistentClient(path=persist_dir, settings=chroma_settings)
-        except Exception:
+        if not use_ephemeral:
+            try:
+                os.makedirs(self.persist_dir, exist_ok=True)
+                self.client = chromadb.PersistentClient(path=self.persist_dir, settings=chroma_settings)
+            except Exception:
+                self.client = chromadb.EphemeralClient(settings=chroma_settings)
+        else:
             self.client = chromadb.EphemeralClient(settings=chroma_settings)
 
         self.collection = self.client.get_or_create_collection(
@@ -179,25 +189,40 @@ class RAGEngine:
             self.collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
 
     def query(self, query_text: str, top_k: int = 3) -> Dict[str, Any]:
-        count = self.collection.count()
-        if count == 0:
-            self._index_markdown_documents()
-            count = self.collection.count()
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                count = self.collection.count()
+                if count == 0:
+                    self._index_markdown_documents()
+                    count = self.collection.count()
 
-        if count == 0:
+                if count == 0:
+                    return {
+                        "query": query_text,
+                        "current_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "schedule_context": "知識庫尚未載入任何文件",
+                        "matches": [],
+                    }
+
+                k = min(top_k, count)
+                res = self.collection.query(
+                    query_texts=[query_text],
+                    n_results=k,
+                    include=["documents", "metadatas", "distances"],
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                # 第 1 次異常重連持久化索引，第 2 次異常立即降級純記憶體索引確保 100% 永不中斷
+                self._init_collection(use_ephemeral=(attempt >= 1))
+        else:
             return {
                 "query": query_text,
                 "current_time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "schedule_context": "知識庫尚未載入任何文件",
+                "schedule_context": f"RAG 檢索暫時異常（{type(last_exc).__name__ if last_exc else 'Error'}），改採內建防護原則",
                 "matches": [],
             }
-
-        k = min(top_k, count)
-        res = self.collection.query(
-            query_texts=[query_text],
-            n_results=k,
-            include=["documents", "metadatas", "distances"],
-        )
 
         docs = (res.get("documents") or [[]])[0]
         metas = (res.get("metadatas") or [[]])[0]

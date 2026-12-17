@@ -15,6 +15,7 @@ from typing import Any, Deque, Dict, List, Optional
 import httpx
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 ROUTER_IP = os.getenv("ROUTER_IP", "172.28.0.10")
@@ -22,6 +23,8 @@ WEB_SERVER_IP = os.getenv("WEB_SERVER_IP", "172.28.0.20")
 BRAIN_IP = os.getenv("BRAIN_IP", "172.28.0.30")
 BRAIN_ALERT_WEBHOOK_URL = os.getenv("BRAIN_ALERT_WEBHOOK_URL", "http://172.28.0.30:9002/alert")
 LINK_BANDWIDTH_MBIT = float(os.getenv("LINK_BANDWIDTH_MBIT", "10"))
+current_link_bandwidth_mbps: float = LINK_BANDWIDTH_MBIT
+current_link_mode: str = "NORMAL_10M"
 
 ALERT_MBPS_THRESHOLD = float(os.getenv("ALERT_MBPS_THRESHOLD", "3.5"))
 ALERT_PPS_THRESHOLD = float(os.getenv("ALERT_PPS_THRESHOLD", "180"))
@@ -31,9 +34,11 @@ SHARED_STATE_DIR = os.getenv("SHARED_STATE_DIR", "/shared_state")
 
 IPTABLES_BIN = "iptables"
 
-# 即時封包抽樣緩衝區與來源連線滑動視窗
+# 即時封包抽樣緩衝區與來源連線滑動視窗 (雙軌真實 L4 全協定 + L7 HTTP)
 tshark_samples: Deque[Dict[str, Any]] = deque(maxlen=500)
-tshark_ip_timestamps: Deque[tuple[float, str, int]] = deque(maxlen=6000)
+tshark_ip_timestamps: Deque[tuple[float, str, int]] = deque(maxlen=25000)
+# (ts, src_ip, proto_num, frame_len, is_syn_only, is_ack, udp_sport, dst_port)
+l4_packet_window: Deque[tuple[float, str, int, int, bool, bool, int, int]] = deque(maxlen=30000)
 state_lock = threading.Lock()
 
 # 已套用的防禦規則紀錄
@@ -47,6 +52,7 @@ latest_telemetry: Dict[str, Any] = {
     "bps": 0.0,
     "mbps": 0.0,
     "bandwidth_limit_mbps": LINK_BANDWIDTH_MBIT,
+    "link_mode": "NORMAL_10M",
     "bandwidth_utilization_pct": 0.0,
     "http_error_rate": 0.0,
     "legit_sla_pct": 100.0,
@@ -57,7 +63,71 @@ latest_telemetry: Dict[str, Any] = {
 }
 
 last_alert_timestamp: float = 0.0
+last_reset_timestamp: float = 0.0
+last_mitigation_timestamp: float = 0.0
 consecutive_breach_count: int = 0
+pcap_capture_lock = threading.Lock()
+LATEST_ATTACK_PCAP_PATH = os.path.join(SHARED_STATE_DIR, "latest_attack_capture.pcap")
+
+
+def capture_forensic_pcap(
+    output_path: str = LATEST_ATTACK_PCAP_PATH,
+    duration_sec: int = 3,
+    max_packets: int = 1800,
+) -> Dict[str, Any]:
+    """於邊界路由器使用 tshark 側錄真實流經 eth0 之 L4/L7 封包，存成標準 Wireshark .pcap 證據檔。"""
+    dur = max(1, min(8, int(duration_sec)))
+    cnt = max(50, min(5000, int(max_packets)))
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    tmp_pcap = output_path + ".tmp.pcap"
+
+    if not pcap_capture_lock.acquire(blocking=False):
+        return {
+            "ok": os.path.exists(output_path),
+            "path": output_path,
+            "size_bytes": os.path.getsize(output_path) if os.path.exists(output_path) else 0,
+            "note": "背景側錄進行中，沿用最新留存封包檔",
+        }
+    try:
+        mac = get_eth0_mac()
+        mac_prefix = f"ether src {mac} and " if mac else ""
+        # 保留所有流經邊界往目標伺服器（含未攔截與攻擊源）之真實封包；若已有封鎖則改抓雙向讓取證有封包
+        bpf = f"(udp or tcp) and host {WEB_SERVER_IP}" if len(applied_rules) > 0 else f"{mac_prefix}(udp or tcp) and dst host {WEB_SERVER_IP}"
+        cmd = [
+            "tshark", "-i", "eth0", "-n", "-Q",
+            "-F", "pcap",
+            "-f", bpf,
+            "-a", f"duration:{dur}",
+            "-c", str(cnt),
+            "-w", tmp_pcap,
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, timeout=dur + 6, check=False)
+        if os.path.exists(tmp_pcap) and os.path.getsize(tmp_pcap) > 24:
+            os.replace(tmp_pcap, output_path)
+            sz = os.path.getsize(output_path)
+            write_json_atomic(
+                os.path.join(SHARED_STATE_DIR, "pcap_meta.json"),
+                {
+                    "available": True,
+                    "captured_at": time.time(),
+                    "captured_time_str": time.strftime("%H:%M:%S"),
+                    "duration_sec": dur,
+                    "size_bytes": sz,
+                    "size_kb": round(sz / 1024.0, 1),
+                    "path": output_path,
+                },
+            )
+            return {"ok": True, "path": output_path, "size_bytes": sz}
+        return {"ok": False, "error": "側錄未擷取到封包"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if os.path.exists(tmp_pcap):
+            try:
+                os.remove(tmp_pcap)
+            except OSError:
+                pass
+        pcap_capture_lock.release()
 
 
 def detect_iptables_binary() -> str:
@@ -91,8 +161,20 @@ def setup_router_dataplane() -> None:
     setup_iptables_chains()
 
 
-def setup_tc_shaping() -> None:
-    """使用 Linux tc (HTB + TBF) 將業務轉發線路頻寬限制為 10 Mbps，並保留管理控制通道順暢。"""
+def setup_tc_shaping(bandwidth_mbps: Optional[float] = None) -> None:
+    """使用 Linux tc (HTB + TBF) 將業務轉發線路頻寬動態限制為指定上限（平時 10 Mbps ／ 海纜受損降載 3 Mbps），並保留管理控制通道順暢。"""
+    global current_link_bandwidth_mbps, current_link_mode
+    if bandwidth_mbps is not None:
+        bw = max(2.0, min(20.0, float(bandwidth_mbps)))
+        current_link_bandwidth_mbps = round(bw, 1)
+        current_link_mode = "SUBSEA_CABLE_DEGRADED_3M" if current_link_bandwidth_mbps <= 4.5 else "NORMAL_10M"
+
+    bw_int = max(2, int(round(current_link_bandwidth_mbps)))
+    limit_str = f"{bw_int}mbit"
+    tbf_burst = "16kbit" if bw_int <= 4 else "32kbit"
+    res_rate = f"{max(1, bw_int // 2)}mbit"
+    res_ceil = f"{max(2, bw_int - 1)}mbit"
+
     run_cmd(["tc", "qdisc", "del", "dev", "eth0", "root"])
     run_cmd(["tc", "qdisc", "add", "dev", "eth0", "root", "handle", "1:", "htb", "default", "20"])
     # Class 1:10 管理控制通道 (與 AI Brain 172.28.0.30 及 Gateway 通訊不受資料平面塞爆影響)
@@ -100,20 +182,19 @@ def setup_tc_shaping() -> None:
         "tc", "class", "add", "dev", "eth0", "parent", "1:", "classid", "1:10",
         "htb", "rate", "100mbit", "ceil", "100mbit"
     ])
-    # Class 1:20 關鍵業務專線通道：嚴格限制為 10 Mbps 並掛載 TBF 佇列重現頻寬飽和效應
-    limit_str = f"{int(LINK_BANDWIDTH_MBIT)}mbit"
+    # Class 1:20 關鍵業務專線通道：嚴格限制為目前專線上限並掛載 TBF 佇列重現頻寬飽和／海纜降載效應
     run_cmd([
         "tc", "class", "add", "dev", "eth0", "parent", "1:", "classid", "1:20",
         "htb", "rate", limit_str, "ceil", limit_str
     ])
     run_cmd([
         "tc", "qdisc", "add", "dev", "eth0", "parent", "1:20", "handle", "20:",
-        "tbf", "rate", limit_str, "burst", "32kbit", "latency", "360ms"
+        "tbf", "rate", limit_str, "burst", tbf_burst, "latency", "360ms"
     ])
-    # Class 1:30 預留給 AI Agent 動態下發 tc filter 進行細緻限流 (預設 4mbit)
+    # Class 1:30 預留給 AI Agent 動態下發 tc filter 進行細緻限流
     run_cmd([
         "tc", "class", "add", "dev", "eth0", "parent", "1:", "classid", "1:30",
-        "htb", "rate", "4mbit", "ceil", "5mbit"
+        "htb", "rate", res_rate, "ceil", res_ceil
     ])
 
     for mgmt_ip in (BRAIN_IP, "172.28.0.1"):
@@ -214,11 +295,95 @@ def read_mitigation_rule_hits() -> Dict[str, Any]:
     }
 
 
-def tshark_capture_worker() -> None:
-    """背景執行 tshark 擷取流經邊界路由器的 HTTP 請求封包欄位，供封包特徵過濾器與來源統計使用。"""
+def get_eth0_mac() -> str:
+    """讀取本機 eth0 MAC 位址，供 tshark 單臂路由過濾重複封包（僅計算通過防火牆轉發往目標之封包）。"""
+    try:
+        with open("/sys/class/net/eth0/address", "r", encoding="utf-8") as f:
+            mac = f.read().strip().lower()
+            if re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+                return mac
+    except Exception:
+        pass
+    return ""
+
+
+def _tshark_flag_true(val: str) -> bool:
+    return val.strip().lower() in ("1", "true", "yes")
+
+
+def tshark_l4_capture_worker() -> None:
+    """軌道一：背景執行 tshark 擷取所有轉發往 web-server 之真實 L4 (UDP/TCP) 封包，計算 Per-IP 流層級特徵。"""
+    mac = get_eth0_mac()
+    mac_prefix = f"ether src {mac} and " if mac else ""
+    bpf = f"{mac_prefix}(udp or tcp) and dst host {WEB_SERVER_IP}"
     cmd = [
-        "tshark", "-i", "eth0", "-l", "-n",
-        "-f", f"tcp dst port 8000 and dst host {WEB_SERVER_IP}",
+        "tshark", "-i", "eth0", "-l", "-n", "-Q",
+        "-f", bpf,
+        "-T", "fields",
+        "-E", "separator=\t",
+        "-e", "ip.src",
+        "-e", "ip.proto",
+        "-e", "frame.len",
+        "-e", "tcp.flags.syn",
+        "-e", "tcp.flags.ack",
+        "-e", "udp.srcport",
+        "-e", "tcp.dstport",
+        "-e", "udp.dstport",
+    ]
+    while True:
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1
+            )
+            if proc.stdout is None:
+                time.sleep(3.0)
+                continue
+            for line in proc.stdout:
+                now = time.time()
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) < 3:
+                    continue
+                src_ip = fields[0].strip()
+                if not src_ip or src_ip in (ROUTER_IP, WEB_SERVER_IP, BRAIN_IP):
+                    continue
+                proto_raw = fields[1].strip().split(",")[0]
+                proto_num = int(proto_raw) if proto_raw.isdigit() else 6
+                flen_raw = fields[2].strip().split(",")[0]
+                frame_len = int(flen_raw) if flen_raw.isdigit() else 64
+
+                syn_flag = _tshark_flag_true(fields[3]) if len(fields) > 3 else False
+                ack_flag = _tshark_flag_true(fields[4]) if len(fields) > 4 else False
+                is_syn_only = syn_flag and (not ack_flag)
+
+                udp_sport_raw = fields[5].strip().split(",")[0] if len(fields) > 5 else ""
+                udp_sport = int(udp_sport_raw) if udp_sport_raw.isdigit() else 0
+
+                tcp_dport_raw = fields[6].strip().split(",")[0] if len(fields) > 6 else ""
+                udp_dport_raw = fields[7].strip().split(",")[0] if len(fields) > 7 else ""
+                dst_port = (
+                    int(udp_dport_raw)
+                    if udp_dport_raw.isdigit()
+                    else (int(tcp_dport_raw) if tcp_dport_raw.isdigit() else 8000)
+                )
+
+                with state_lock:
+                    l4_packet_window.append(
+                        (now, src_ip, proto_num, frame_len, is_syn_only, ack_flag, udp_sport, dst_port)
+                    )
+                    tshark_ip_timestamps.append((now, src_ip, frame_len))
+            proc.wait()
+        except Exception:
+            pass
+        time.sleep(2.0)
+
+
+def tshark_http_capture_worker() -> None:
+    """軌道二：背景執行 tshark 擷取流經邊界路由器的真實 HTTP 請求封包欄位，供 L7 行為畫像與防藏毒過濾器使用。"""
+    mac = get_eth0_mac()
+    mac_prefix = f"ether src {mac} and " if mac else ""
+    cmd = [
+        "tshark", "-i", "eth0", "-l", "-n", "-Q",
+        "-f", f"{mac_prefix}tcp dst port 8000 and dst host {WEB_SERVER_IP}",
         "-Y", "http.request",
         "-T", "fields",
         "-E", "separator=\t",
@@ -254,7 +419,6 @@ def tshark_capture_worker() -> None:
                 referer = fields[6].strip() if len(fields) > 6 else ""
 
                 with state_lock:
-                    tshark_ip_timestamps.append((now, src_ip, frame_len))
                     tshark_samples.append(
                         {
                             "timestamp": now,
@@ -271,6 +435,87 @@ def tshark_capture_worker() -> None:
         except Exception:
             pass
         time.sleep(2.0)
+
+
+def compute_l4_per_ip_stats(window_sec: float = 6.0) -> Dict[str, Dict[str, Any]]:
+    """依據最近 window_sec 秒真實 L4 tshark 封包計算每個來源 IP 的完整物理流特徵（對齊 CICFlowMeter 指標）。"""
+    now = time.time()
+    cutoff = max(now - window_sec, last_reset_timestamp)
+    with state_lock:
+        recent = [p for p in l4_packet_window if p[0] >= cutoff]
+
+    if not recent:
+        return {}
+
+    grouped: Dict[str, List[tuple[float, int, int, bool, bool, int, int]]] = {}
+    for ts, sip, proto, flen, syn_only, ack, usport, dport in recent:
+        grouped.setdefault(sip, []).append((ts, proto, flen, syn_only, ack, usport, dport))
+
+    total_pkts_all = len(recent)
+    per_ip: Dict[str, Dict[str, Any]] = {}
+
+    for sip, pkts in grouped.items():
+        n = len(pkts)
+        ts_list = [p[0] for p in pkts]
+        span = max(0.8, min(window_sec, (ts_list[-1] - ts_list[0]) if n > 1 else window_sec))
+        # 若該 IP 持續發射則以實際觀測視窗計速，避免短突發除數過小失真
+        eff_dt = max(1.5, min(window_sec, max(span, now - ts_list[0])))
+
+        lens = [p[2] for p in pkts]
+        total_bytes = sum(lens)
+        avg_len = total_bytes / n
+        var_len = sum((x - avg_len) ** 2 for x in lens) / n
+        std_len = math.sqrt(var_len)
+
+        iats_us: List[float] = []
+        for i in range(1, n):
+            dt_us = max(1.0, (ts_list[i] - ts_list[i - 1]) * 1_000_000.0)
+            iats_us.append(dt_us)
+        if iats_us:
+            iat_mean = sum(iats_us) / len(iats_us)
+            iat_std = math.sqrt(sum((d - iat_mean) ** 2 for d in iats_us) / len(iats_us))
+        else:
+            iat_mean = 200_000.0
+            iat_std = 0.0
+
+        udp_cnt = sum(1 for p in pkts if p[1] == 17)
+        tcp_cnt = sum(1 for p in pkts if p[1] == 6)
+        syn_only_cnt = sum(1 for p in pkts if p[3])
+        ack_cnt = sum(1 for p in pkts if p[4])
+        udp_sports = [p[5] for p in pkts if p[1] == 17 and p[5] > 0]
+        dst_ports = [p[6] for p in pkts if p[6] > 0]
+
+        dom_proto = 17 if udp_cnt >= tcp_cnt else 6
+        dom_udp_sport = Counter(udp_sports).most_common(1)[0][0] if udp_sports else 0
+        dom_dport = Counter(dst_ports).most_common(1)[0][0] if dst_ports else 8000
+
+        pps = n / eff_dt
+        bps_bytes = total_bytes / eff_dt
+        mbps = (bps_bytes * 8.0) / 1_000_000.0
+
+        per_ip[sip] = {
+            "ip": sip,
+            "pkt_count": n,
+            "share_pct": round((n / max(1, total_pkts_all)) * 100.0, 2),
+            "pps": round(pps, 2),
+            "bytes_per_sec": round(bps_bytes, 1),
+            "mbps": round(mbps, 3),
+            "avg_pkt_len": round(avg_len, 1),
+            "std_pkt_len": round(std_len, 1),
+            "min_pkt_len": int(min(lens)),
+            "max_pkt_len": int(max(lens)),
+            "iat_mean_us": round(iat_mean, 1),
+            "iat_std_us": round(iat_std, 1),
+            "udp_ratio": round(udp_cnt / n, 4),
+            "tcp_ratio": round(tcp_cnt / n, 4),
+            "syn_only_ratio": round(syn_only_cnt / n, 4),
+            "ack_ratio": round(ack_cnt / n, 4),
+            "dominant_proto": dom_proto,
+            "dominant_udp_sport": dom_udp_sport,
+            "dominant_dst_port": dom_dport,
+        }
+
+    return per_ip
 
 
 def read_json_file(path: str, default: Any) -> Any:
@@ -399,11 +644,16 @@ async def telemetry_monitor_loop() -> None:
             rtt_ms = float(legit_sla.get("avg_rtt_ms", 26.0))
             domestic_flash_sla = sim_status.get("domestic_flash_sla_pct")
 
-            util_pct = round(min(150.0, (mbps / max(0.1, LINK_BANDWIDTH_MBIT)) * 100.0), 1)
+            active_limit = max(1.0, float(current_link_bandwidth_mbps))
+            util_pct = round(min(150.0, (mbps / active_limit) * 100.0), 1)
             cooldown_rem = max(0.0, ALERT_COOLDOWN_SECONDS - (now - last_alert_timestamp))
 
+            # 海纜受損降載模式（如 3 Mbps）自動等比例收緊頻寬與升級門檻
+            effective_alert_mbps = min(ALERT_MBPS_THRESHOLD, round(active_limit * 0.45, 2))
+            effective_esc_mbps = min(4.5, round(active_limit * 0.60, 2))
+
             is_breached = (
-                mbps >= ALERT_MBPS_THRESHOLD
+                mbps >= effective_alert_mbps
                 or pps >= ALERT_PPS_THRESHOLD
                 or http_error_rate >= ALERT_ERROR_RATE_THRESHOLD
                 or sla_pct < 80.0
@@ -415,20 +665,35 @@ async def telemetry_monitor_loop() -> None:
                 consecutive_breach_count = 0
 
             triggered_now = False
-            if consecutive_breach_count >= 2 and cooldown_rem <= 0.0:
+            # 智慧冷卻突破 (Adaptive Cooldown Override)：
+            # 若已套用過防禦規則超過 6 秒，但 SLA 又驟降至 < 70% 或流量飆破門檻（代表多波段換 IP 逃逸攻擊！），立即突破 30s 冷卻觸發升級排查！
+            adaptive_escalation = (
+                len(applied_rules) > 0
+                and (now - last_mitigation_timestamp) >= 6.0
+                and (now - last_alert_timestamp) >= 8.0
+                and (sla_pct < 70.0 or mbps >= effective_esc_mbps)
+            )
+            if consecutive_breach_count >= 2 and (cooldown_rem <= 0.0 or adaptive_escalation):
                 last_alert_timestamp = now
                 cooldown_rem = ALERT_COOLDOWN_SECONDS
                 triggered_now = True
+                alert_prefix = "ESC" if adaptive_escalation else "ALT"
+                reason_prefix = (
+                    "偵測到多波段逃逸／防禦後再度過載，自動突破冷卻升級排查"
+                    if adaptive_escalation
+                    else "邊界流量或服務異常超標"
+                )
                 alert_payload = {
-                    "alert_id": f"ALT-{int(now)}-{uuid.uuid4().hex[:6]}",
+                    "alert_id": f"{alert_prefix}-{int(now)}-{uuid.uuid4().hex[:6]}",
                     "timestamp": now,
                     "mbps": mbps,
                     "ingress_mbps": ingress_mbps,
                     "pps": pps,
                     "http_error_rate": http_error_rate,
                     "legit_sla_pct": sla_pct,
+                    "is_escalation": adaptive_escalation,
                     "reason": (
-                        f"邊界流量或服務異常超標 (頻寬={mbps:.2f} Mbps, "
+                        f"{reason_prefix} (頻寬={mbps:.2f} Mbps, "
                         f"封包率={pps:.0f} PPS, 錯誤率={http_error_rate*100:.1f}%, "
                         f"合法用戶 SLA={sla_pct:.1f}%)"
                     ),
@@ -436,6 +701,12 @@ async def telemetry_monitor_loop() -> None:
                 write_json_atomic(
                     os.path.join(SHARED_STATE_DIR, "latest_alert.json"), alert_payload
                 )
+                # 告警觸發瞬間於背景自動側錄 3 秒真實攻擊 .pcap 鐵證供 Wireshark 取證下載
+                threading.Thread(
+                    target=capture_forensic_pcap,
+                    kwargs={"duration_sec": 3, "max_packets": 1800},
+                    daemon=True,
+                ).start()
                 asyncio.create_task(notify_brain_webhook(client, alert_payload))
 
             active_rules_snapshot = [
@@ -451,16 +722,28 @@ async def telemetry_monitor_loop() -> None:
 
             mitigation_hits = read_mitigation_rule_hits()
 
+            # 計算最近 1.5 秒通過防火牆實際轉發往 web-server 之真實 TCP SYN-only 速率
+            syn_cutoff = max(now - 1.5, last_reset_timestamp)
+            with state_lock:
+                recent_syn_cnt = sum(
+                    1
+                    for p in l4_packet_window
+                    if p[0] >= syn_cutoff and p[4] and p[1] != "172.28.0.11"
+                )
+            forwarded_syn_pps = round(recent_syn_cnt / 1.5, 1)
+
             point = {
                 "timestamp": now,
                 "time_str": time.strftime("%H:%M:%S", time.localtime(now)),
                 "pps": pps,
                 "ingress_pps": ingress_pps,
+                "forwarded_syn_pps": forwarded_syn_pps,
                 "bps": bps,
                 "mbps": mbps,
                 "ingress_mbps": ingress_mbps,
                 "dropped_mbps": dropped_mbps,
-                "bandwidth_limit_mbps": LINK_BANDWIDTH_MBIT,
+                "bandwidth_limit_mbps": active_limit,
+                "link_mode": current_link_mode,
                 "bandwidth_utilization_pct": util_pct,
                 "http_error_rate": http_error_rate,
                 "legit_sla_pct": sla_pct,
@@ -515,8 +798,9 @@ def parse_conntrack_and_flows() -> Dict[str, Any]:
     # 2. 結合 tshark 近期滑動視窗 (6 秒) 封包計數，確保短連線或 stateless 洪水亦能精確追蹤
     now = time.time()
     window_sec = 6.0
+    cutoff_ts = max(now - window_sec, last_reset_timestamp)
     with state_lock:
-        recent_pkts = [item for item in tshark_ip_timestamps if now - item[0] <= window_sec]
+        recent_pkts = [item for item in tshark_ip_timestamps if item[0] >= cutoff_ts]
 
     for _, src_ip, flen in recent_pkts:
         if src_ip not in (ROUTER_IP, WEB_SERVER_IP, BRAIN_IP):
@@ -529,7 +813,8 @@ def parse_conntrack_and_flows() -> Dict[str, Any]:
             os.path.join(SHARED_STATE_DIR, "webserver_samples.json"), []
         )
         for s in ws_samples:
-            if now - float(s.get("timestamp", 0)) <= 8.0:
+            ts_val = float(s.get("timestamp", 0))
+            if ts_val >= max(now - 8.0, last_reset_timestamp):
                 sip = s.get("src_ip", "")
                 if sip and sip not in (ROUTER_IP, WEB_SERVER_IP, BRAIN_IP):
                     ip_counts[sip] += 1
@@ -543,15 +828,25 @@ def parse_conntrack_and_flows() -> Dict[str, Any]:
             if p > 0:
                 entropy -= p * math.log2(p)
 
+    l4_stats_map = compute_l4_per_ip_stats(window_sec=window_sec)
     top_sources = []
     for ip, cnt in ip_counts.most_common(15):
-        est_mbps = round(((ip_bytes[ip] * 8.0) / window_sec) / 1_000_000.0, 3)
+        l4_info = l4_stats_map.get(ip, {})
+        est_mbps = (
+            float(l4_info["mbps"])
+            if "mbps" in l4_info
+            else round(((ip_bytes[ip] * 8.0) / window_sec) / 1_000_000.0, 3)
+        )
         top_sources.append(
             {
                 "ip": ip,
                 "connection_or_packet_count": cnt,
                 "share_pct": round((cnt / max(1, total_count)) * 100.0, 2),
                 "estimated_mbps": est_mbps,
+                "pps": l4_info.get("pps", round(cnt / window_sec, 1)),
+                "dominant_proto": "UDP" if l4_info.get("dominant_proto") == 17 else "TCP",
+                "dominant_udp_sport": l4_info.get("dominant_udp_sport", 0),
+                "syn_only_ratio": l4_info.get("syn_only_ratio", 0.0),
             }
         )
 
@@ -580,11 +875,18 @@ class RemoveRuleRequest(BaseModel):
     rule_id: str
 
 
+class LinkProfileRequest(BaseModel):
+    bandwidth_mbps: float = 10.0
+    mode: Optional[str] = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_router_dataplane()
-    capture_thread = threading.Thread(target=tshark_capture_worker, daemon=True)
-    capture_thread.start()
+    l4_thread = threading.Thread(target=tshark_l4_capture_worker, daemon=True)
+    l4_thread.start()
+    http_thread = threading.Thread(target=tshark_http_capture_worker, daemon=True)
+    http_thread.start()
     monitor_task = asyncio.create_task(telemetry_monitor_loop())
     yield
     monitor_task.cancel()
@@ -609,24 +911,44 @@ async def get_conntrack_sources() -> Dict[str, Any]:
 @app.get("/packet_samples")
 async def get_packet_samples() -> Dict[str, Any]:
     now = time.time()
+    cutoff = max(now - 12.0, last_reset_timestamp)
     with state_lock:
-        samples = [s for s in tshark_samples if now - float(s.get("timestamp", 0)) <= 12.0]
+        samples = [s for s in tshark_samples if float(s.get("timestamp", 0)) >= cutoff]
 
-    # 合併應用層觀察到的近期樣本，確保標頭與查詢特徵抽樣完整
+    # 合併應用層觀察到的近期樣本，並嚴格過濾掉上次 /reset 之前之舊情境殘留樣本
     ws_samples = read_json_file(
         os.path.join(SHARED_STATE_DIR, "webserver_samples.json"), []
     )
-    recent_ws = [s for s in ws_samples if now - float(s.get("timestamp", 0)) <= 12.0]
-    combined = (samples + recent_ws)[-250:]
+    recent_ws = [s for s in ws_samples if float(s.get("timestamp", 0)) >= cutoff]
+    combined = (samples + recent_ws)[-300:]
+    l4_stats = compute_l4_per_ip_stats(window_sec=6.0)
     return {
         "timestamp": now,
+        "capture_mode": "REAL_L4_L7_TSHARK",
         "sample_count": len(combined),
+        "l4_active_ip_count": len(l4_stats),
+        "l4_per_ip_stats": l4_stats,
         "samples": combined,
     }
 
 
+@app.get("/capture_pcap")
+def api_capture_pcap(seconds: int = 3, fresh: bool = False):
+    """提供真實 Wireshark .pcap 取證封包檔下載（優先提供攻擊告警當下留存檔，或即時錄製最新封包）。"""
+    if fresh or (not os.path.exists(LATEST_ATTACK_PCAP_PATH)):
+        res = capture_forensic_pcap(duration_sec=seconds, max_packets=1800)
+        if not res.get("ok") and not os.path.exists(LATEST_ATTACK_PCAP_PATH):
+            return JSONResponse(status_code=503, content={"ok": False, "error": res.get("error", "側錄失敗")})
+    return FileResponse(
+        LATEST_ATTACK_PCAP_PATH,
+        media_type="application/vnd.tcpdump.pcap",
+        filename=f"edge_router_forensic_{time.strftime('%H%M%S')}.pcap",
+    )
+
+
 @app.post("/mitigate")
 async def apply_mitigation(req: MitigateRequest) -> Dict[str, Any]:
+    global last_mitigation_timestamp
     now = time.time()
     results = []
     for cmd in req.commands:
@@ -668,6 +990,7 @@ async def apply_mitigation(req: MitigateRequest) -> Dict[str, Any]:
         proc = run_cmd(tokens)
         rule_id = f"RULE-{uuid.uuid4().hex[:8]}"
         if proc.returncode == 0:
+            last_mitigation_timestamp = now
             applied_rules[rule_id] = {
                 "rule_id": rule_id,
                 "command": cmd,
@@ -677,6 +1000,9 @@ async def apply_mitigation(req: MitigateRequest) -> Dict[str, Any]:
                 "ttl_seconds": req.ttl_seconds,
                 "expires_at": now + req.ttl_seconds,
             }
+            # 防禦規則剛生效：清空緩解前殘留的 L4 視窗統計，立即反映防禦後真實淨轉發封包率
+            with state_lock:
+                l4_packet_window.clear()
         results.append(
             {
                 "rule_id": rule_id if proc.returncode == 0 else None,
@@ -704,18 +1030,49 @@ async def remove_rule(req: RemoveRuleRequest) -> Dict[str, Any]:
     return {"removed": removed, "rule_id": req.rule_id, "active_rules_count": len(applied_rules)}
 
 
+@app.post("/link_profile")
+async def set_link_profile(req: LinkProfileRequest) -> Dict[str, Any]:
+    """動態切換邊界專線實體 tc 頻寬上限（平時 10 Mbps ↔ 海纜受損降載 3 Mbps 戰時備援）。"""
+    global current_link_mode
+    setup_tc_shaping(bandwidth_mbps=req.bandwidth_mbps)
+    if req.mode:
+        current_link_mode = str(req.mode)
+    latest_telemetry["bandwidth_limit_mbps"] = current_link_bandwidth_mbps
+    latest_telemetry["link_mode"] = current_link_mode
+    write_json_atomic(
+        os.path.join(SHARED_STATE_DIR, "telemetry.json"),
+        {"current": latest_telemetry, "history": list(telemetry_history)},
+    )
+    return {
+        "ok": True,
+        "bandwidth_limit_mbps": current_link_bandwidth_mbps,
+        "link_mode": current_link_mode,
+    }
+
+
 @app.post("/reset")
 async def reset_router_network() -> Dict[str, Any]:
     """一鍵重置邊界路由器防禦規則、流量控制佇列、抽樣緩衝區與告警冷卻計時。"""
-    global last_alert_timestamp, consecutive_breach_count
+    global last_alert_timestamp, last_reset_timestamp, last_mitigation_timestamp, consecutive_breach_count
     applied_rules.clear()
     run_cmd([IPTABLES_BIN, "-F", "AIOPS_MITIGATION"])
+    run_cmd(["conntrack", "-F"])
     setup_tc_shaping()
     last_alert_timestamp = 0.0
+    last_mitigation_timestamp = 0.0
+    # 預留 0.35s 排空 tshark stdout 管線與飛行中之舊情境殘餘封包，徹底杜絕跨情境誤判
+    last_reset_timestamp = time.time() + 0.35
     consecutive_breach_count = 0
     with state_lock:
         tshark_samples.clear()
         tshark_ip_timestamps.clear()
+        l4_packet_window.clear()
+    write_json_atomic(os.path.join(SHARED_STATE_DIR, "webserver_samples.json"), [])
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            await client.post(f"http://{WEB_SERVER_IP}:8000/reset_samples")
+    except Exception:
+        pass
     return {
         "ok": True,
         "message": "邊界路由器防火牆規則、10 Mbps TBF 佇列與告警冷卻狀態已重置",

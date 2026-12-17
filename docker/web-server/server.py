@@ -24,6 +24,31 @@ active_requests = 0
 recent_outcomes: Deque[tuple[float, int, float]] = deque(maxlen=4000)
 # 儲存近期抽樣請求元資料供遙測雙重備援
 recent_http_samples: Deque[Dict[str, Any]] = deque(maxlen=400)
+# 由 edge-router 雙軌真實 tshark 即時量測「通過防火牆後」之淨轉發 TCP SYN 速率 (不受靜默 DROP 幽靈連線殘留影響)
+forwarded_syn_pps_live: float = 0.0
+SYN_PPS_SOFT_LIMIT = float(os.getenv("SYN_PPS_SOFT_LIMIT", "110"))
+SYN_PPS_HARD_LIMIT = float(os.getenv("SYN_PPS_HARD_LIMIT", "240"))
+
+
+def read_forwarded_syn_pps() -> float:
+    """讀取邊界路由器最新實測之淨轉發 TCP SYN-only 封包速率 (封鎖後 1~2 秒內自動歸零)。"""
+    try:
+        tel_path = os.path.join(SHARED_STATE_DIR, "telemetry.json")
+        if os.path.exists(tel_path):
+            with open(tel_path, "r", encoding="utf-8") as f:
+                cur = json.load(f).get("current", {})
+                if time.time() - float(cur.get("timestamp", 0.0)) <= 4.0:
+                    return float(cur.get("forwarded_syn_pps", 0.0))
+    except Exception:
+        pass
+    return 0.0
+
+
+class _UDPDiscardProtocol(asyncio.DatagramProtocol):
+    """輕量級實驗用 UDP 接收端，用於於封閉網段吸收重放之 L4 UDP 測試流量並避免產生多餘 ICMP 回覆。"""
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        return
 
 
 def configure_return_routes() -> None:
@@ -69,12 +94,15 @@ def compute_window_metrics(window_sec: float = 4.0) -> Dict[str, Any]:
 
 
 async def metrics_writer_loop() -> None:
+    global forwarded_syn_pps_live
     os.makedirs(SHARED_STATE_DIR, exist_ok=True)
     metrics_path = os.path.join(SHARED_STATE_DIR, "webserver_metrics.json")
     samples_path = os.path.join(SHARED_STATE_DIR, "webserver_samples.json")
     while True:
         try:
+            forwarded_syn_pps_live = read_forwarded_syn_pps()
             metrics = compute_window_metrics()
+            metrics["forwarded_syn_pps"] = forwarded_syn_pps_live
             tmp_m = metrics_path + ".tmp"
             with open(tmp_m, "w", encoding="utf-8") as f:
                 json.dump(metrics, f, ensure_ascii=False)
@@ -87,15 +115,26 @@ async def metrics_writer_loop() -> None:
             os.replace(tmp_s, samples_path)
         except Exception:
             pass
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.6)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_return_routes()
+    loop = asyncio.get_running_loop()
+    udp_transport = None
+    try:
+        udp_transport, _ = await loop.create_datagram_endpoint(
+            lambda: _UDPDiscardProtocol(),
+            local_addr=("0.0.0.0", 8000),
+        )
+    except Exception:
+        udp_transport = None
     writer_task = asyncio.create_task(metrics_writer_loop())
     yield
     writer_task.cancel()
+    if udp_transport is not None:
+        udp_transport.close()
 
 
 app = FastAPI(
@@ -113,6 +152,14 @@ async def health_check() -> Dict[str, Any]:
     }
 
 
+@app.post("/reset_samples")
+async def reset_samples() -> Dict[str, Any]:
+    """切換情境或重置虛擬網路時同步清空伺服器記憶體抽樣與歷史統計，杜絕舊情境樣本跨情境殘留。"""
+    recent_http_samples.clear()
+    recent_outcomes.clear()
+    return {"ok": True}
+
+
 @app.api_route("/api/tickets", methods=["GET", "POST"])
 async def query_or_book_tickets(request: Request) -> Response:
     global active_requests
@@ -126,28 +173,13 @@ async def query_or_book_tickets(request: Request) -> Response:
     cookie_val = headers_dict.get("cookie", "")
     has_valid_cookie = "tw_ticket_session=" in cookie_val
 
-    # 提取模擬封包之整數 L4 協定、反射來源特徵埠與 SYN 半開標記供脫敏統計器使用
-    try:
-        proto_num = int(headers_dict.get("x-cic-proto", "6"))
-    except ValueError:
-        proto_num = 6
-    try:
-        feature_port = int(headers_dict.get("x-cic-sport", "8000"))
-    except ValueError:
-        feature_port = 8000
-    syn_only = headers_dict.get("x-cic-synonly", "0") == "1"
-
+    # 真實計算應用層 HTTP 請求大小（不再依賴任何自訂 X-CIC-* 遙測標頭；L4 封包特徵完全由 edge-router tshark 擷取）
     content_len = int(headers_dict.get("content-length", "0") or 0)
-    if syn_only:
-        estimated_payload_len = random.randint(48, 66)
-    elif "x-cic-pktbytes" in headers_dict and headers_dict["x-cic-pktbytes"].isdigit():
-        estimated_payload_len = int(headers_dict["x-cic-pktbytes"])
-    else:
-        estimated_payload_len = content_len + len(full_uri) + sum(
-            len(k) + len(v) for k, v in headers_dict.items()
-        )
+    estimated_payload_len = content_len + len(full_uri) + sum(
+        len(k) + len(v) for k, v in headers_dict.items()
+    )
 
-    # 抽樣保存請求元資料 (僅供內部封包特徵統計器讀取並由 guardrails 過濾)
+    # 抽樣保存真實 HTTP 請求元資料（僅供內部封包特徵統計器讀取並由 guardrails 物理脫敏）
     if len(recent_http_samples) < 400 or random.random() < 0.45:
         recent_http_samples.append(
             {
@@ -158,10 +190,6 @@ async def query_or_book_tickets(request: Request) -> Response:
                 "user_agent": headers_dict.get("user-agent", "")[:300],
                 "has_cookie": has_valid_cookie,
                 "payload_length": estimated_payload_len,
-                "proto_num": proto_num,
-                "feature_port": feature_port,
-                "syn_only": syn_only,
-                "has_cic_meta": ("x-cic-proto" in headers_dict) or ("x-cic-sport" in headers_dict) or ("x-cic-synonly" in headers_dict),
                 "extra_headers": " | ".join(
                     f"{k}:{v[:200]}"
                     for k, v in headers_dict.items()
@@ -169,6 +197,23 @@ async def query_or_book_tickets(request: Request) -> Response:
                 )[:600],
             }
         )
+
+    # 真實反映未被邊界防火牆攔截之 TCP SYN 洪水對伺服器 Listen Queue 造成的擁塞壓力（一經 iptables DROP 立即解除）
+    if forwarded_syn_pps_live > SYN_PPS_HARD_LIMIT:
+        await asyncio.sleep(0.28)
+        latency_ms = (time.perf_counter() - start_ts) * 1000.0
+        recent_outcomes.append((now_wall, 503, latency_ms))
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "service_unavailable",
+                "message": "伺服器 TCP SYN 連線佇列擁塞，請稍後再試",
+                "forwarded_syn_pps": forwarded_syn_pps_live,
+            },
+        )
+    if forwarded_syn_pps_live > SYN_PPS_SOFT_LIMIT:
+        overflow = forwarded_syn_pps_live - SYN_PPS_SOFT_LIMIT
+        await asyncio.sleep(min(0.32, overflow * 0.0022))
 
     # 模擬有限的伺服器 Worker 佇列容量，當高流量湧入時若逾時無法取得槽位則回傳 HTTP 503
     try:
